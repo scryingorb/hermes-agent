@@ -22,9 +22,8 @@ def _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length):
             logger.debug("Invalid ollama_num_ctx config value: %r", _override)
     if agent._ollama_num_ctx is None and is_local_server(agent.base_url, agent.provider):
         try:
-            # api_key may be a callable (Entra token provider); detection needs a string.
-            _key = agent.api_key if isinstance(agent.api_key, str) else ""
-            _detected = query_ollama_num_ctx(agent.model, agent.base_url, api_key=_key or "")
+            # Keep a token source intact so the probe can identify its memo without minting.
+            _detected = query_ollama_num_ctx(agent.model, agent.base_url, api_key=agent.api_key)
             if _detected and _detected > 0:
                 agent._ollama_num_ctx = _detected
         except Exception as exc:

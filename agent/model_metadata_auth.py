@@ -3,7 +3,7 @@
 A probe authenticates the way the configured route authenticates that exact URL: the caller's
 credential when it supplied one (a failed token source stays keyless, never borrowing a saved
 account), else the key the runtime sends there (``model.base_url``'s credential, then the pool or
-own key of the ``providers:`` entry owning the URL; a ``key_cmd`` token is never minted for a probe,
+own key of the ``providers:`` entry owning the URL; config lookup never runs ``key_cmd``,
 and no saved key goes beside a live credential source or an Entra ID main endpoint),
 plus the headers configured for it (``model.default_headers`` on the main endpoint, the owning
 entry's ``extra_headers``). A caller that drops the key (pricing in ``hermes insights``, a restored
@@ -23,7 +23,7 @@ from typing import Any
 from agent.cache_bounds import evict_oldest
 from agent.command_token_source import materialize_probe_api_key
 from agent.credential_persistence import fingerprint_secret_value
-from agent.model_metadata_memo_keys import endpoint_memo_key
+from agent.model_metadata_memo_keys import endpoint_disk_slot, endpoint_memo_key
 from hermes_cli.config import get_config_path, load_config
 from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version_or_none
 from hermes_cli.config_providers import get_custom_provider_extra_headers
@@ -109,12 +109,14 @@ def _live_credential_source_serves(base_url: str) -> bool:
     return not live_url or _same_endpoint(live_url, base_url)
 
 
+def _use_configured_key(api_key: object, base_url: str) -> bool:
+    return not api_key and bool(base_url) and not _live_credential_source_serves(base_url)
+
+
 def probe_api_key(api_key: object, base_url: str) -> object:
     """*api_key* when the caller supplied a credential (a token source included), else the configured
     one, unless a live credential source serves *base_url* (then none: a probe never mints a token)."""
-    if api_key or not base_url or _live_credential_source_serves(base_url):
-        return api_key
-    return _resolve(base_url)[0]
+    return _resolve(base_url)[0] if _use_configured_key(api_key, base_url) else api_key
 
 
 @dataclass(frozen=True, repr=False)
@@ -135,6 +137,31 @@ def probe_headers(api_key: object, base_url: str) -> dict[str, str]:
     return {**({"Authorization": f"Bearer {token}"} if token else {}), **headers}
 
 
+@dataclass(frozen=True, repr=False)
+class ProbeRoute:
+    """Keep a probe's credential source and headers together from cache lookup through HTTP."""
+
+    api_key: object
+    headers: dict[str, str]
+
+    @classmethod
+    def resolve(cls, api_key: object, base_url: str) -> ProbeRoute:
+        if isinstance(api_key, ProbeAuth):
+            return cls(api_key.api_key, api_key.headers)
+        configured, headers = _resolve(base_url) if base_url else ("", {})
+        return cls(configured if _use_configured_key(api_key, base_url) else api_key, headers)
+
+    def disk_slot(self, target: str) -> str | None:
+        return endpoint_disk_slot(_auth_memo_key(target, self.api_key, self.headers))
+
+    def materialize(self) -> ProbeAuth | None:
+        """Mint only on a miss. A public fallback must never be saved as the source's answer."""
+        token = materialize_probe_api_key(self.api_key)
+        if callable(self.api_key) and not token:
+            return None
+        return ProbeAuth(token, self.headers)
+
+
 def probe_memo_key(normalized: str, api_key: object) -> tuple[str, str]:
     """``endpoint_memo_key`` for the auth a probe of *normalized* sends; configured headers get their own slot.
 
@@ -142,10 +169,14 @@ def probe_memo_key(normalized: str, api_key: object) -> tuple[str, str]:
     exactly as ``""`` does: the two must share one probe memo and one disk row, or each re-probes (and can
     never invalidate) the other's entry (#181569).
     """
+    headers = _resolve(normalized)[1] if normalized else {}
+    return _auth_memo_key(normalized, api_key, headers)
+
+
+def _auth_memo_key(normalized: str, api_key: object, headers: dict[str, str]) -> tuple[str, str]:
     if api_key == "no-key-required":
         api_key = ""
     url, slot = endpoint_memo_key(normalized, api_key)
-    headers = _resolve(normalized)[1] if normalized else {}
     return (url, f"{slot}|h:{fingerprint_secret_value(repr(sorted(headers.items())))}") if headers else (url, slot)
 
 

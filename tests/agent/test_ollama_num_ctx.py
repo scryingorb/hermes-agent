@@ -5,12 +5,23 @@ Covers:
   run_agent.py — _ollama_num_ctx detection + extra_body injection
 """
 
-from unittest.mock import patch, MagicMock
+import json
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-
+from agent import model_metadata
+from agent.agent_init_ollama import _configure_ollama_num_ctx
 from agent.model_metadata import query_ollama_num_ctx, query_ollama_supports_vision
+from agent.transports.chat_completions import ChatCompletionsTransport
+from hermes_cli.config import save_config
+from providers import get_provider_profile
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -86,6 +97,165 @@ class TestQueryOllamaNumCtx:
         assert result == 32768
 
 
+@pytest.fixture
+def ollama_gateway():
+    """One model and GGUF maximum, different Modelfile settings per route (#182121)."""
+    shows = []
+    windows = {"route-large": 131_072, "route-small": 65_536}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            if self.path == "/api/tags":
+                return self.reply(200, {"models": [{"name": "fixture:latest"}]})
+            self.reply(404, {})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path != "/api/show" or body.get("name") != "fixture:latest":
+                return self.reply(404, {})
+            route = self.headers.get("X-Route") or self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if route == "no-key-required":
+                route = ""
+            shows.append(route)
+            if route not in windows:
+                return self.reply(503, {})
+            self.reply(200, {"parameters": f"num_ctx {windows[route]}", "model_info": {"llama.context_length": 262_144}})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", shows, windows
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _startup_options(url, key, *, override=None, cap=None):
+    agent = SimpleNamespace(model="fixture:latest", base_url=url, api_key=key, provider="custom", quiet_mode=True)
+    _configure_ollama_num_ctx(agent, {"ollama_num_ctx": override}, cap)
+    kwargs = ChatCompletionsTransport().build_kwargs(
+        model=agent.model, messages=[{"role": "user", "content": "Hi"}], base_url=url,
+        provider_profile=get_provider_profile("custom"), ollama_num_ctx=agent._ollama_num_ctx,
+    )
+    return agent._ollama_num_ctx, kwargs["extra_body"]["options"]["num_ctx"]
+
+
+def _query_in_child(url, *keys):
+    """A new interpreter shares only the test profile's disk cache with the parent."""
+    probe = """
+import json
+import sys
+from agent.model_metadata import query_ollama_num_ctx
+print(json.dumps([query_ollama_num_ctx("fixture:latest", sys.argv[1], key) for key in sys.argv[2:]]))
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", probe, url, *keys], capture_output=True, text=True, timeout=45, check=True,
+    )
+    return json.loads(child.stdout.splitlines()[-1])
+
+
+@pytest.mark.parametrize("first,second", [("route-large", "route-small"), ("route-small", "route-large")])
+def test_startup_options_follow_the_credential_across_processes(ollama_gateway, first, second):
+    url, shows, windows = ollama_gateway
+    assert _startup_options(url, first) == (windows[first], windows[first])
+    assert _query_in_child(url, second, first) == [windows[second], windows[first]]
+    assert _startup_options(url, second) == (windows[second], windows[second])
+    assert _startup_options(url, "unused", override=98_304, cap=65_536) == (98_304, 98_304)
+    assert _startup_options(url, "route-large", cap=65_536) == (65_536, 65_536)
+    assert shows == [first, second]
+
+
+@pytest.mark.parametrize("key,alias", [("", "no-key-required"), ("no-key-required", "")], ids=["empty", "placeholder"])
+def test_keyless_upgrade_ignores_legacy_num_ctx_across_processes(ollama_gateway, key, alias):
+    url, shows, windows = ollama_gateway
+    root = url.removesuffix("/v1")
+    target = f"{root}|fixture:latest"
+    # Before route scoping, even an authenticated response went into this bare row.
+    model_metadata._local_probe_disk_put("server_type", root, "ollama")
+    model_metadata._local_probe_disk_put("ollama_num_ctx", target, windows["route-large"])
+    cache = model_metadata._local_probe_disk_cache_path()
+    before = json.loads(cache.read_text(encoding="utf-8"))
+
+    windows[""] = 81_920
+    assert _query_in_child(url, key) == [81_920]
+    assert _startup_options(url, alias) == (81_920, 81_920)
+    assert shows == [""]
+
+    # Expire just the new row. A failed refresh must not resurrect the still-fresh legacy answer.
+    rows = json.loads(cache.read_text(encoding="utf-8"))
+    rows[f"ollama_num_ctx:v2:{target}"]["ts"] = time.time() - 301
+    cache.write_text(json.dumps(rows), encoding="utf-8")
+    del windows[""]
+    assert query_ollama_num_ctx("fixture:latest", url, key) is None
+    windows[""] = 98_304
+    assert _startup_options(url, key) == (98_304, 98_304)
+    assert _query_in_child(url, alias) == [98_304]
+    assert shows == ["", "", ""]
+    after = json.loads(cache.read_text(encoding="utf-8"))
+    assert all(after[name] == row for name, row in before.items())
+
+
+def test_token_source_recovery_and_warm_reuse(ollama_gateway):
+    url, shows, windows = ollama_gateway
+    windows[""] = 81_920  # The public route succeeds even if the token source fails.
+
+    def mint():
+        # A config edit while key_cmd runs must not put the new route's response in the old row.
+        save_config({"model": {"base_url": url, "default_headers": {"X-Route": "route-large"}}})
+        return "route-small"
+
+    failed = MagicMock(cache_identity="fixture-command", side_effect=RuntimeError("source unavailable"))
+    assert query_ollama_num_ctx("fixture:latest", url, failed) is None
+    assert _startup_options(url, MagicMock(cache_identity="fixture-command", side_effect=mint)) == (65_536, 65_536)
+    save_config({"model": {"base_url": url}})
+    warm = MagicMock(cache_identity="fixture-command", return_value="route-small")
+    assert _startup_options(url, warm) == (65_536, 65_536)
+    warm.assert_not_called()
+    # No stable identity means no disk reuse, even for the same callable.
+    opaque = iter(["route-large", "route-small"]).__next__
+    assert _startup_options(url, opaque) == (131_072, 131_072)
+    assert _startup_options(url, opaque) == (65_536, 65_536)
+    assert shows == ["route-small", "route-large", "route-small"]
+    saved = model_metadata._local_probe_disk_cache_path().read_text(encoding="utf-8")
+    assert all(secret not in saved for secret in ("fixture-command", "minted:", "route-small", "route-large"))
+
+
+@pytest.mark.parametrize("routing", ["configured-key", "header-only", "header-with-bearer"])
+def test_configured_route_ignores_legacy_row_and_retries_failures(ollama_gateway, routing):
+    url, shows, windows = ollama_gateway
+    legacy = f"{url.removesuffix('/v1')}|fixture:latest"
+    model_metadata._local_probe_disk_put("ollama_num_ctx", legacy, 81_920)
+
+    def configure(route):
+        auth = {"api_key": route} if routing == "configured-key" else {"default_headers": {"X-Route": route}}
+        save_config({"model": {"provider": "custom", "base_url": url, "default": "fixture:latest", **auth}})
+
+    def query():
+        return query_ollama_num_ctx("fixture:latest", url, "same-bearer" if routing == "header-with-bearer" else "")
+
+    configure("route-large")
+    assert query() == 131_072
+    configure("route-small")
+    del windows["route-small"]
+    assert query() is None
+    windows["route-small"] = 65_536
+    assert query() == 65_536
+    configure("route-large")
+    assert query() == 131_072
+    assert shows == ["route-large", "route-small", "route-small"]
+    assert model_metadata._local_probe_disk_get("ollama_num_ctx", legacy) == 81_920
+    saved = model_metadata._local_probe_disk_cache_path().read_text(encoding="utf-8")
+    assert all(secret not in saved for secret in (*windows, "same-bearer", "X-Route"))
 
 
 class TestQueryOllamaSupportsVision:

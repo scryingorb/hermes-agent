@@ -25,11 +25,10 @@ from agent.context_default_record import mark_context_defaulted, mark_context_un
 from agent.model_metadata_llamacpp import _apply_llamacpp_props, llamacpp_context
 from agent.model_metadata_memo_bounds import MEMO_LOCK, bound_codex_caches, remember_endpoint_models as _remember_endpoint_models, remember_local_probe
 from agent.process_transport import is_local_server as _is_local_server
-from agent.model_metadata_auth import local_probe_memo_key, probe_api_key, probe_headers, probe_memo_key
+from agent.model_metadata_auth import ProbeRoute, local_probe_memo_key, probe_api_key, probe_headers, probe_memo_key
 from agent.model_metadata_memo_keys import endpoint_disk_slot as _endpoint_disk_slot, forget_local_probe_memo
 
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname
-
 from hermes_constants import OPENROUTER_MODELS_URL, openrouter_variant_base
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, unpriced_replay_fields, without_persistence_fields
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
@@ -154,8 +153,7 @@ def _is_connect_timeout(exc: BaseException) -> bool:
     return isinstance(exc, httpx.ConnectTimeout)
 
 
-# Disk L2 for local-endpoint probes so back-to-back CLI cold starts skip the waterfall.
-# Only SUCCESSFUL probes persist (a down server must not pin a negative verdict).
+# Persist only successful local probes across CLI starts. A down server must never pin a failure.
 _LOCAL_PROBE_DISK_TTL_SECONDS = 300.0
 
 
@@ -1368,26 +1366,28 @@ def _ollama_show(server_url: str, api_key: object, bare_model: str, timeout: flo
 
 def _is_ollama_server(base_url: str, api_key: object) -> bool:
     try:
-        # Forward the API key: a remote API-keyed endpoint answers the probe waterfall with 401s without it,
-        # and an unauthorized probe can never produce a positive verdict (#89863).
+        # A gated endpoint answers the probe waterfall with 401s without the caller's key (#89863).
         return detect_local_server_type(base_url, api_key=api_key) == "ollama"
     except Exception:
         return False
 
 
-def query_ollama_num_ctx(model: str, base_url: str, api_key: str = "") -> Optional[int]:
-    """Ollama ``/api/show`` context (Modelfile num_ctx, else GGUF max); the value to send as ``num_ctx``."""
+def query_ollama_num_ctx(model: str, base_url: str, api_key: object = "") -> Optional[int]:
+    """Runtime Modelfile num_ctx (else GGUF max). Even keyless callers need v2: any route could write a legacy row."""
     bare_model, server_url = _strip_provider_prefix(model), _server_root(base_url)
     if not _is_ollama_server(base_url, api_key):
         return None
-    _disk_key = f"{server_url}|{bare_model}"
-    disk_hit = _local_probe_disk_get("ollama_num_ctx", _disk_key)
-    if isinstance(disk_hit, int) and disk_hit > 0:
+    route = ProbeRoute.resolve(api_key, base_url)
+    disk_key = route.disk_slot(f"v2:{server_url}|{bare_model}")
+    disk_hit = _local_probe_disk_get("ollama_num_ctx", disk_key) if disk_key is not None else None
+    if type(disk_hit) is int and disk_hit > 0:
         return disk_hit
-    data = _ollama_show(server_url, api_key, bare_model, auth_url=base_url)
+    if (auth := route.materialize()) is None:
+        return None
+    data = _ollama_show(server_url, auth, bare_model, auth_url=base_url)
     ctx = _ollama_show_context(data, gguf_first=False) if data is not None else None
-    if ctx is not None:
-        _local_probe_disk_put("ollama_num_ctx", _disk_key, ctx)
+    if ctx is not None and ctx > 0 and disk_key is not None:
+        _local_probe_disk_put("ollama_num_ctx", disk_key, ctx)
     return ctx
 
 
